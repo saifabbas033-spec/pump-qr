@@ -24,9 +24,11 @@
     .btn-green { background: #10b981; color: #052e16; margin-top: 8px; }
     .btn-red { background: #ef4444; color: #fff; margin-top: 8px; }
     .btn-gray { background: #334155; color: #cbd5e1; width: auto; padding: 6px 12px; font-size: 12px; }
+    .btn-del { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid #ef4444; width: auto; padding: 4px 9px; font-size: 11px; border-radius: 7px; margin-top: 4px; }
     .total-box { background: rgba(16, 185, 129, 0.1); border: 1px solid #10b981; border-radius: 12px; padding: 12px; text-align: center; margin-bottom: 14px; }
     .total-box .label { font-size: 12px; color: #94a3b8; }
     .total-box .val { font-size: 26px; font-weight: 800; color: #34d399; margin-top: 4px; }
+    .total-box .count { font-size: 12px; color: #cbd5e1; margin-top: 4px; font-weight: 600; }
     .qr-wrap { text-align: center; background: #fff; padding: 14px; border-radius: 12px; margin-top: 12px; }
     .qr-wrap img { width: 220px; height: 220px; }
     .row { display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #334155; font-size: 14px; }
@@ -65,17 +67,18 @@
     </header>
 
     <div class="container">
-      <!-- SIRF AAJ KA TOTAL -->
+      <!-- SIRF AAJ KA TOTAL + ENTRY COUNT -->
       <div class="total-box">
         <div class="label" id="totalLabel">Aaj ka QR Collection</div>
         <div class="val" id="todayTotal">₹0</div>
+        <div class="count" id="todayCount">Total Entries: 0</div>
       </div>
 
       <!-- NOZZLE MAN QR SECTION -->
       <div id="nozzleSection" class="card">
         <label class="muted" style="display:block; margin-bottom:6px;">Customer Amount (₹)</label>
         <input id="payAmt" type="number" inputmode="numeric" placeholder="e.g. 500" />
-        <input id="payNote" type="text" placeholder="Note / Vehicle No. (Optional)" />
+        <input id="payNote" type="text" placeholder="Note / Vehicle 4-Digit No. (Optional)" />
         <button class="btn-blue" onclick="generateQR()">Show QR Code</button>
 
         <div id="qrBox" class="hidden">
@@ -118,7 +121,10 @@
           <label class="muted" style="display:block; margin-bottom:4px;">Date chunein:</label>
           <input type="date" id="historyDateInput" onchange="renderHistoryByDate()" />
           <div class="hist-summary">
-            <span class="muted" id="histDateLabel">Selected Date Total</span>
+            <div>
+              <div class="muted" id="histDateLabel">Selected Date Total</div>
+              <div class="muted" id="histDateCount" style="color:#cbd5e1; margin-top:2px;">0 Entries</div>
+            </div>
             <strong style="color:#34d399; font-size:18px;" id="histDateTotal">₹0</strong>
           </div>
           <div id="histAdminBreakdown" class="hidden" style="margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid #334155;"></div>
@@ -254,9 +260,47 @@
       document.getElementById("saveStatus").textContent = "";
     }
 
+    function checkDuplicateWarning(amt, note) {
+      const today = getTodayISO();
+      const myTodayRows = allPayments.filter(
+        r => normalizeDate(r.date) === today && r.name === currentUser.name
+      );
+
+      // 1. Check same vehicle 4-digit number or exact note today
+      const cleanNote = note.replace(/\s+/g, "").toLowerCase();
+      if (cleanNote.length >= 3) {
+        const sameVehicle = myTodayRows.find(r => {
+          const prevNote = String(r.note || "").replace(/\s+/g, "").toLowerCase();
+          return prevNote && prevNote === cleanNote;
+        });
+        if (sameVehicle) {
+          return confirm(
+            `⚠️ Duplicate Vehicle/Note Warning!\n\nAaj vehicle/note "${note}" ke naam se ₹${sameVehicle.amount} pehle se save hai.\n\nKya yeh doosra alag payment hai?`
+          );
+        }
+      }
+
+      // 2. Check same amount within last 2 minutes
+      if (myTodayRows.length > 0) {
+        const lastEntry = myTodayRows[myTodayRows.length - 1];
+        if (Number(lastEntry.amount) === amt) {
+          return confirm(
+            `⚠️ Same Amount Warning!\n\nAapki pichhli entry bhi ₹${amt} ki hi thi.\n\nKya yeh doosra alag payment hai?`
+          );
+        }
+      }
+
+      return true;
+    }
+
     async function savePayment() {
       const amt = parseFloat(document.getElementById("payAmt").value);
       const note = document.getElementById("payNote").value.trim();
+
+      if (!checkDuplicateWarning(amt, note)) {
+        return;
+      }
+
       const btn = document.getElementById("saveBtn");
       const status = document.getElementById("saveStatus");
 
@@ -279,6 +323,27 @@
         status.textContent = "❌ Error! Internet check karein.";
       } finally {
         btn.disabled = false;
+      }
+    }
+
+    async function deleteEntry(rowNum, name, amt) {
+      if (!rowNum) {
+        alert("Apps Script update karke New Version deploy karein tab Delete chalega.");
+        return;
+      }
+      const ok = confirm(`Kya aap ${name} ki ₹${amt} wali entry DELETE karna chahte hain?`);
+      if (!ok) return;
+
+      try {
+        await fetch(API_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "delete", row: rowNum })
+        });
+        setTimeout(loadPayments, 2000);
+      } catch (e) {
+        alert("Delete nahi ho paya. Internet check karein.");
       }
     }
 
@@ -309,9 +374,11 @@
     }
 
     function buildRowsHTML(rows) {
+      const isAdmin = currentUser && currentUser.role === "admin";
       return rows.slice().reverse().map(r => {
         const dStr = normalizeDate(r.date);
         const tStr = formatTime(r.time);
+        const amtVal = Number(r.amount || 0);
         return `
           <div class="row">
             <div>
@@ -319,7 +386,10 @@
               <div class="muted">${dStr} &nbsp;|&nbsp; ${tStr}</div>
               ${r.note ? `<div class="muted" style="color:#cbd5e1; margin-top:2px;">Note: ${r.note}</div>` : ""}
             </div>
-            <strong style="color:#38bdf8; font-size:15px;">₹${Number(r.amount || 0).toFixed(0)}</strong>
+            <div style="text-align:right;">
+              <strong style="color:#38bdf8; font-size:15px; display:block;">₹${amtVal.toFixed(0)}</strong>
+              ${isAdmin ? `<button class="btn-del" onclick="deleteEntry(${r.row || 0}, '${r.name}', ${amtVal})">Delete</button>` : ""}
+            </div>
           </div>
         `;
       }).join("");
@@ -336,14 +406,24 @@
 
       const total = visibleRows.reduce((s, r) => s + Number(r.amount || 0), 0);
       document.getElementById("todayTotal").textContent = `₹${total.toFixed(0)}`;
+      document.getElementById("todayCount").textContent = `Total Entries: ${visibleRows.length}`;
 
       if (currentUser.role === "admin") {
         const byName = {};
-        Object.values(USERS).forEach(u => { if (u.role === "staff") byName[u.name] = 0; });
-        todayRows.forEach(r => { byName[r.name] = (byName[r.name] || 0) + Number(r.amount || 0); });
+        const countByName = {};
+        Object.values(USERS).forEach(u => {
+          if (u.role === "staff") {
+            byName[u.name] = 0;
+            countByName[u.name] = 0;
+          }
+        });
+        todayRows.forEach(r => {
+          byName[r.name] = (byName[r.name] || 0) + Number(r.amount || 0);
+          countByName[r.name] = (countByName[r.name] || 0) + 1;
+        });
 
         document.getElementById("adminList").innerHTML = Object.entries(byName)
-          .map(([n, a]) => `<div class="row"><span>${n}</span><strong style="color:#34d399;">₹${a.toFixed(0)}</strong></div>`)
+          .map(([n, a]) => `<div class="row"><span>${n} <span class="muted">(${countByName[n]} entries)</span></span><strong style="color:#34d399;">₹${a.toFixed(0)}</strong></div>`)
           .join("");
       }
 
@@ -375,15 +455,25 @@
 
       const total = visibleRows.reduce((s, r) => s + Number(r.amount || 0), 0);
       document.getElementById("histDateTotal").textContent = `₹${total.toFixed(0)}`;
+      document.getElementById("histDateCount").textContent = `Total Entries: ${visibleRows.length}`;
 
       if (currentUser.role === "admin") {
         breakdownEl.classList.remove("hidden");
         const byName = {};
-        Object.values(USERS).forEach(u => { if (u.role === "staff") byName[u.name] = 0; });
-        dateRows.forEach(r => { byName[r.name] = (byName[r.name] || 0) + Number(r.amount || 0); });
+        const countByName = {};
+        Object.values(USERS).forEach(u => {
+          if (u.role === "staff") {
+            byName[u.name] = 0;
+            countByName[u.name] = 0;
+          }
+        });
+        dateRows.forEach(r => {
+          byName[r.name] = (byName[r.name] || 0) + Number(r.amount || 0);
+          countByName[r.name] = (countByName[r.name] || 0) + 1;
+        });
 
         breakdownEl.innerHTML = Object.entries(byName)
-          .map(([n, a]) => `<div class="row" style="padding:5px 0; font-size:13px;"><span>${n}</span><strong style="color:#34d399;">₹${a.toFixed(0)}</strong></div>`)
+          .map(([n, a]) => `<div class="row" style="padding:5px 0; font-size:13px;"><span>${n} <span class="muted">(${countByName[n]})</span></span><strong style="color:#34d399;">₹${a.toFixed(0)}</strong></div>`)
           .join("");
       } else {
         breakdownEl.classList.add("hidden");
